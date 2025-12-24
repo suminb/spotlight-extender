@@ -13,10 +13,12 @@ public actor ConfluenceProvider: SourceProvider {
     private var pageLimit: Int = 100 // Pages per request
     private var maxPages: Int? = nil // Max total pages to fetch (nil = unlimited)
     private var requestsPerSecond: Double = 2.0 // Rate limit: requests per second
+    private var cacheTTL: TimeInterval = 3600 // Cache TTL in seconds (default 1 hour)
     private let logger = Logger(label: "com.spotlightextender.confluence")
     
     private let session: URLSession
     private var lastRequestTime: Date?
+    private var syncCache: SyncCache?
     
     public init() {
         let config = URLSessionConfiguration.default
@@ -68,10 +70,21 @@ public actor ConfluenceProvider: SourceProvider {
             self.maxPages = max > 0 ? max : nil
         }
         
+        // Cache TTL (time-to-live) - skip pages fetched within this time
+        if let ttl = settings["cacheTTL"] as? Double {
+            self.cacheTTL = max(0, ttl)
+        } else if let ttlString = settings["cacheTTL"] as? String, let ttl = Double(ttlString) {
+            self.cacheTTL = max(0, ttl)
+        }
+        
+        // Initialize sync cache
+        self.syncCache = SyncCache(source: identifier)
+        
         logger.info("Confluence provider configured", metadata: [
             "baseURL": .string(url.absoluteString),
             "spaces": .string(spaceKeys.isEmpty ? "all" : spaceKeys.joined(separator: ", ")),
-            "requestsPerSecond": .stringConvertible(requestsPerSecond)
+            "requestsPerSecond": .stringConvertible(requestsPerSecond),
+            "cacheTTL": .stringConvertible(cacheTTL)
         ])
     }
     
@@ -83,66 +96,109 @@ public actor ConfluenceProvider: SourceProvider {
         }
         
         let maxPagesInfo = maxPages.map { String($0) } ?? "unlimited"
+        let cacheTTLInfo = cacheTTL > 0 ? "\(Int(cacheTTL))s" : "disabled"
+        
         logger.info("Fetching Confluence documents", metadata: [
             "since": .string(since?.ISO8601Format() ?? "beginning"),
             "spaces": .string(spaceKeys.isEmpty ? "all" : spaceKeys.joined(separator: ", ")),
-            "maxPages": .string(maxPagesInfo)
+            "maxPages": .string(maxPagesInfo),
+            "cacheTTL": .string(cacheTTLInfo)
         ])
         
-        var allDocuments: [IndexableDocument] = []
+        // Step 1: Fetch all page metadata (without content) to determine what needs fetching
+        var allPageMeta: [ConfluencePage] = []
         var start = 0
         var hasMore = true
-        var errorCount = 0
+        
+        logger.info("Scanning pages to determine fetch priorities...")
         
         while hasMore {
             let (pages, total) = try await fetchPages(baseURL: baseURL, since: since, start: start)
+            allPageMeta.append(contentsOf: pages)
+            start += pages.count
+            hasMore = start < total
             
-            // Determine effective total based on maxPages limit
-            let effectiveTotal = maxPages.map { min($0, total) } ?? total
-            
-            logger.info("Fetching page contents", metadata: [
-                "batch": .stringConvertible(pages.count),
-                "progress": .string("\(start)/\(effectiveTotal)")
+            logger.debug("Scanned pages", metadata: [
+                "progress": .string("\(start)/\(total)")
+            ])
+        }
+        
+        logger.info("Found pages", metadata: [
+            "total": .stringConvertible(allPageMeta.count)
+        ])
+        
+        // Step 2: Categorize pages by fetch priority
+        var neverFetched: [ConfluencePage] = []
+        var stale: [ConfluencePage] = []
+        var fresh: [ConfluencePage] = []
+        
+        if let cache = syncCache {
+            for page in allPageMeta {
+                if await !cache.wasFetched(pageId: page.id) {
+                    neverFetched.append(page)
+                } else if await cache.needsFetch(pageId: page.id, ttl: cacheTTL) {
+                    stale.append(page)
+                } else {
+                    fresh.append(page)
+                }
+            }
+        } else {
+            // No cache, treat all as never fetched
+            neverFetched = allPageMeta
+        }
+        
+        logger.info("Page fetch priorities", metadata: [
+            "neverFetched": .stringConvertible(neverFetched.count),
+            "stale": .stringConvertible(stale.count),
+            "fresh": .stringConvertible(fresh.count)
+        ])
+        
+        // Step 3: Build fetch queue - prioritize never-fetched, then stale
+        var fetchQueue = neverFetched + stale
+        
+        // Apply maxPages limit to fetch queue
+        if let max = maxPages, fetchQueue.count > max {
+            fetchQueue = Array(fetchQueue.prefix(max))
+            logger.info("Limited fetch queue to maxPages", metadata: [
+                "maxPages": .stringConvertible(max)
+            ])
+        }
+        
+        if fetchQueue.isEmpty {
+            logger.info("All pages are fresh, nothing to fetch")
+            return []
+        }
+        
+        // Step 4: Fetch content for pages in the queue
+        var allDocuments: [IndexableDocument] = []
+        var errorCount = 0
+        
+        for (index, page) in fetchQueue.enumerated() {
+            logger.info("Fetching page", metadata: [
+                "title": .string(page.title),
+                "index": .string("\(index + 1)/\(fetchQueue.count)"),
+                "status": .string(neverFetched.contains(where: { $0.id == page.id }) ? "new" : "stale")
             ])
             
-            for (index, page) in pages.enumerated() {
-                // Check if we've hit the max pages limit
-                if let max = maxPages, allDocuments.count >= max {
-                    logger.info("Reached max pages limit", metadata: [
-                        "maxPages": .stringConvertible(max)
-                    ])
-                    hasMore = false
-                    break
+            do {
+                if let document = try await fetchPageContent(baseURL: baseURL, page: page) {
+                    allDocuments.append(document)
+                    
+                    // Mark as fetched in cache
+                    await syncCache?.markFetched(pageId: page.id, title: page.title)
                 }
-                
-                logger.info("Fetching page", metadata: [
+            } catch {
+                errorCount += 1
+                logger.warning("Failed to fetch page content, skipping", metadata: [
+                    "pageId": .string(page.id),
                     "title": .string(page.title),
-                    "index": .string("\(start + index + 1)/\(effectiveTotal)")
+                    "error": .string(error.localizedDescription)
                 ])
-                
-                do {
-                    if let document = try await fetchPageContent(baseURL: baseURL, page: page) {
-                        allDocuments.append(document)
-                    }
-                } catch {
-                    errorCount += 1
-                    logger.warning("Failed to fetch page content, skipping", metadata: [
-                        "pageId": .string(page.id),
-                        "title": .string(page.title),
-                        "error": .string(error.localizedDescription)
-                    ])
-                }
-            }
-            
-            start += pages.count
-            
-            // Check both pagination and max limit
-            if let max = maxPages, allDocuments.count >= max {
-                hasMore = false
-            } else {
-                hasMore = start < total
             }
         }
+        
+        // Save cache
+        try? await syncCache?.save()
         
         if errorCount > 0 {
             logger.warning("Some pages could not be fetched", metadata: [

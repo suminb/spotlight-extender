@@ -217,6 +217,9 @@ struct Configure: AsyncParsableCommand {
     @Option(name: .long, help: "Max pages to fetch (for testing, default: unlimited)")
     var maxPages: Int?
     
+    @Option(name: .long, help: "Cache TTL in seconds - skip pages fetched within this time (default: 3600 = 1 hour)")
+    var cacheTTL: Int?
+    
     @Option(name: .long, help: "Workspace ID (for Notion)")
     var workspaceId: String?
     
@@ -255,6 +258,9 @@ struct Configure: AsyncParsableCommand {
         }
         if let maxPages = maxPages {
             settings["maxPages"] = String(maxPages)
+        }
+        if let cacheTTL = cacheTTL {
+            settings["cacheTTL"] = String(cacheTTL)
         }
         if let workspaceId = workspaceId {
             settings["workspaceId"] = workspaceId

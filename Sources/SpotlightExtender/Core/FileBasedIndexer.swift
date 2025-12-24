@@ -10,8 +10,9 @@ public actor FileBasedIndexer {
         if let dir = directory {
             self.indexDirectory = dir
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            self.indexDirectory = appSupport.appendingPathComponent("SpotlightExtender/IndexedDocuments", isDirectory: true)
+            // Use Documents/_SpotlightExtender - indexed by Spotlight, unobtrusive naming
+            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            self.indexDirectory = documents.appendingPathComponent("_SpotlightExtender", isDirectory: true)
         }
     }
     
@@ -43,70 +44,59 @@ public actor FileBasedIndexer {
         ])
     }
     
-    /// Save a single document as a file
+    /// Save a single document as an HTML file that redirects to the URL
+    /// HTML files are fully indexed by Spotlight and contain searchable content
     private func saveDocument(_ document: IndexableDocument) throws {
         let sourceDir = indexDirectory.appendingPathComponent(document.source, isDirectory: true)
         try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
         
-        // Create a .webloc file that opens the URL when double-clicked
+        // Sanitize filename
         let safeTitle = document.title
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
             .prefix(100)
         
-        let filename = "\(safeTitle).webloc"
+        let filename = "\(safeTitle).html"
         let fileURL = sourceDir.appendingPathComponent(String(filename))
         
-        // Create webloc plist content
-        if let url = document.url {
-            let weblocContent: [String: Any] = ["URL": url.absoluteString]
-            let plistData = try PropertyListSerialization.data(fromPropertyList: weblocContent, format: .xml, options: 0)
-            try plistData.write(to: fileURL)
-        }
+        guard let url = document.url else { return }
         
-        // Also create a text file with the content for full-text search
-        let textFilename = "\(safeTitle).txt"
-        let textFileURL = sourceDir.appendingPathComponent(String(textFilename))
+        // Escape HTML content
+        let escapedContent = document.content
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\n", with: "<br>\n")
         
-        var textContent = """
-        \(document.title)
+        let escapedTitle = document.title
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
         
-        Source: \(document.source)
+        // Create HTML that redirects to the URL when opened
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <meta http-equiv="refresh" content="0; url=\(url.absoluteString)">
+            <title>\(escapedTitle)</title>
+            <script>window.location.href = "\(url.absoluteString)";</script>
+        </head>
+        <body>
+            <h1>\(escapedTitle)</h1>
+            <p><a href="\(url.absoluteString)">Open in Confluence</a></p>
+            <p><strong>Source:</strong> \(document.source)</p>
+            \(document.author.map { "<p><strong>Author:</strong> \($0)</p>" } ?? "")
+            \(document.keywords.isEmpty ? "" : "<p><strong>Keywords:</strong> \(document.keywords.joined(separator: ", "))</p>")
+            <hr>
+            <div>\(escapedContent)</div>
+        </body>
+        </html>
         """
         
-        if let url = document.url {
-            textContent += "\nURL: \(url.absoluteString)"
-        }
-        
-        if let author = document.author {
-            textContent += "\nAuthor: \(author)"
-        }
-        
-        if !document.keywords.isEmpty {
-            textContent += "\nKeywords: \(document.keywords.joined(separator: ", "))"
-        }
-        
-        textContent += "\n\n---\n\n\(document.content)"
-        
-        try textContent.write(to: textFileURL, atomically: true, encoding: .utf8)
-        
-        // Set Spotlight comment for the file
-        setSpotlightComment(for: textFileURL, comment: document.title)
-    }
-    
-    /// Set Spotlight comment (kMDItemFinderComment) for a file
-    private func setSpotlightComment(for url: URL, comment: String) {
-        // Use xattr to set the comment
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        process.arguments = [
-            "-w",
-            "com.apple.metadata:kMDItemFinderComment",
-            comment,
-            url.path
-        ]
-        try? process.run()
-        process.waitUntilExit()
+        try html.write(to: fileURL, atomically: true, encoding: .utf8)
     }
     
     /// Remove all documents from a specific source
